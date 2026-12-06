@@ -1,12 +1,15 @@
 from scapy.layers.inet import IP, TCP, UDP
+from scapy.layers.dns import DNS, DNSQR
 from scapy.layers.l2 import Ether
 from fastapi.testclient import TestClient
+import pytest
 from types import SimpleNamespace
 import socket
+from sqlalchemy import create_engine, inspect, text
 
 from sniffer.api import _interfaces, create_app
 from sniffer.capture import CaptureEngine, parse_packet
-from sniffer.db import make_session_factory
+from sniffer.db import make_session_factory, migrate_legacy_packet_metadata
 from sniffer.detection import TrafficAnalyzer
 
 
@@ -49,6 +52,59 @@ def test_analyzer_bounds_source_state():
     assert len(analyzer._syn) == 0
 
 
+def test_analyzer_detects_udp_icmp_dns_and_repeated_connections():
+    analyzer = TrafficAnalyzer(
+        syn_threshold=100,
+        scan_threshold=100,
+        udp_threshold=2,
+        icmp_threshold=2,
+        connection_threshold=2,
+        packet_rate_threshold=100,
+        dns_query_length_threshold=10,
+        window_seconds=5,
+    )
+    udp = {"source_ip": "192.0.2.30", "protocol": "UDP"}
+    assert analyzer.observe(udp, now=1) == []
+    assert analyzer.observe(udp, now=2)[0].category == "udp_traffic_anomaly"
+
+    icmp = {"source_ip": "192.0.2.31", "protocol": "ICMP"}
+    assert analyzer.observe(icmp, now=1) == []
+    assert analyzer.observe(icmp, now=2)[0].category == "icmp_traffic_anomaly"
+
+    dns = {"source_ip": "192.0.2.32", "protocol": "OTHER", "dns_query_length": 11}
+    assert analyzer.observe(dns, now=3)[0].category == "suspicious_dns_pattern"
+    assert analyzer.observe(dns, now=3) == []
+
+    syn = {
+        "source_ip": "192.0.2.33",
+        "destination_ip": "192.0.2.1",
+        "destination_port": 443,
+        "protocol": "TCP",
+        "tcp_flags": "S",
+    }
+    assert analyzer.observe(syn, now=1) == []
+    assert any(d.category == "repeated_connection_attempts" for d in analyzer.observe(syn, now=2))
+
+
+def test_analyzer_bounds_events_per_source_window():
+    analyzer = TrafficAnalyzer(max_events_per_window=3, packet_rate_threshold=100)
+    for now in range(10):
+        analyzer.observe({"source_ip": "192.0.2.1", "protocol": "OTHER"}, now=now)
+    assert len(analyzer._packets["192.0.2.1"]) == 3
+
+
+def test_detection_thresholds_load_from_validated_environment(monkeypatch):
+    monkeypatch.setenv("SNIFFER_UDP_THRESHOLD", "7")
+    monkeypatch.setenv("SNIFFER_DETECTION_WINDOW_SECONDS", "3.5")
+    analyzer = TrafficAnalyzer.from_environment()
+    assert analyzer.udp_threshold == 7
+    assert analyzer.window_seconds == 3.5
+
+    monkeypatch.setenv("SNIFFER_UDP_THRESHOLD", "invalid")
+    with pytest.raises(ValueError, match="SNIFFER_UDP_THRESHOLD"):
+        TrafficAnalyzer.from_environment()
+
+
 def test_packet_parser_returns_only_metadata():
     packet = Ether() / IP(src="192.0.2.1", dst="192.0.2.2") / TCP(sport=1234, dport=443, flags="S")
     packet = packet / b"private-payload"
@@ -62,6 +118,9 @@ def test_packet_parser_returns_only_metadata():
         "protocol": "TCP",
         "packet_length": len(packet),
         "tcp_flags": "S",
+        "dns_query_length": None,
+        "dns_label_count": None,
+        "dns_max_label_length": None,
         "interface": "test0",
     }
     assert "private-payload" not in repr(metadata)
@@ -72,6 +131,17 @@ def test_udp_packet_parser():
     metadata = parse_packet(packet)
     assert metadata["protocol"] == "UDP"
     assert metadata["destination_port"] == 53
+
+
+def test_dns_parser_keeps_only_query_shape_metadata():
+    query = "a" * 52 + ".example.test"
+    packet = IP(src="192.0.2.1", dst="192.0.2.53") / UDP(sport=50000, dport=53) / DNS(qd=DNSQR(qname=query))
+    metadata = parse_packet(packet)
+
+    assert metadata["dns_query_length"] == len(query)
+    assert metadata["dns_label_count"] == 3
+    assert metadata["dns_max_label_length"] == 52
+    assert "example.test" not in repr(metadata)
 
 
 def test_capture_requires_authorization_before_starting():
@@ -114,6 +184,30 @@ def test_api_rejects_invalid_ip_and_acknowledges_events(tmp_path):
         assert event.status_code == 200
         assert client.patch(f"/api/events/{event_id}/acknowledge").json()["acknowledged"] is True
         assert client.get("/api/health").json() == {"status": "ok", "database": "ok"}
+
+
+def test_websocket_delivers_persisted_device_events(tmp_path):
+    app = create_app(make_session_factory(f"sqlite:///{tmp_path / 'alerts.db'}"))
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/ws/alerts") as websocket:
+            assert websocket.receive_json() == {"type": "connected"}
+            response = client.post("/api/devices", json={"ip_address": "192.0.2.41"})
+            assert response.status_code == 200
+            message = websocket.receive_json()
+            assert message["type"] == "event"
+            assert message["event"]["category"] == "new_device"
+            assert client.get("/api/events").json()[0]["id"] == message["event"]["id"]
+
+
+def test_legacy_packet_table_gets_optional_dns_columns(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy.db'}")
+    with engine.begin() as connection:
+        connection.execute(text("CREATE TABLE packet_metadata (id INTEGER PRIMARY KEY)"))
+
+    migrate_legacy_packet_metadata(engine)
+
+    columns = {column["name"] for column in inspect(engine).get_columns("packet_metadata")}
+    assert {"dns_query_length", "dns_label_count", "dns_max_label_length"} <= columns
 
 
 def test_icmp_and_arp_packet_protocols_are_recognized():

@@ -28,6 +28,9 @@ export interface Packet {
   protocol: string
   packet_length: number
   tcp_flags: string | null
+  dns_query_length: number | null
+  dns_label_count: number | null
+  dns_max_label_length: number | null
   interface: string | null
 }
 
@@ -48,4 +51,6 @@ export interface CaptureStatus {
   running: boolean
   interface: string | null
   dropped_packets: number
+  error_count: number
+  last_error: string | null
 }
