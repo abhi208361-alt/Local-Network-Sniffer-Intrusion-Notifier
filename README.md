@@ -1,17 +1,19 @@
 # Local Network Sniffer & Intrusion Notifier
 
-A local-first, detection-only backend for observing packet metadata on a network interface you are authorized to monitor. It maintains a SQLite inventory, records packet headers, and raises bounded sliding-window indicators for elevated TCP SYN rates and connections to many TCP ports. Findings describe observable patterns only; they do not establish malicious intent.
+A local-first, detection-only network monitor for packet metadata visible to a network interface you are authorized to monitor. It maintains a SQLite inventory, records packet headers, and raises bounded sliding-window indicators for elevated TCP SYN rates and connections to many TCP ports. Findings describe observable patterns only; they do not establish malicious intent.
 
 ## What is included
 
+- FastAPI backend and API-backed React/TypeScript SOC dashboard with overview, interfaces, devices, packet monitor, events, reports, and health pages.
 - FastAPI endpoints for health, local interfaces, discovered-device inventory, packet metadata, security events, and capture control.
 - SQLite persistence for devices, packet metadata, security events, configurable-rule storage, and application settings.
 - Scapy capture adapter with a bounded metadata queue; packet payloads are not stored.
 - Explicit authorization acknowledgement required for capture start.
 - SYN-rate and TCP port-scan indicators with per-source sliding windows and cooldowns.
-- Unit/API tests using synthetic packets and temporary databases.
+- JSON/CSV downloads of persisted inventory and events, plus recent packet metadata in JSON.
+- Backend tests using synthetic packets and temporary databases; frontend lint and production-build commands.
 
-This is an initial backend, not the complete SOC application described in the project proposal. It does **not** yet include a React dashboard, account authentication/roles, WebSocket notifications, export reports, device discovery scans, or a full rules/settings UI. Unknown-device events are informational and do not classify a device as hostile.
+This is an initial implementation, not the complete SOC application described in the project proposal. It does **not** yet include account authentication/roles, WebSocket notifications, PDF reports, active device discovery, Windows Firewall inspection, or a full detection-rule/settings UI. Device records are currently added through the API and capture does not infer a device's identity or maliciousness.
 
 ## Requirements and startup
 
@@ -25,12 +27,24 @@ $env:SNIFFER_DATA_DIR = "data"
 python -m sniffer
 ```
 
-The server binds to `127.0.0.1:8000` by default. Browse to `http://127.0.0.1:8000/docs` for the interactive API reference. The database is created at `data/monitor.db`; set `SNIFFER_DATA_DIR` to change the storage directory or `SNIFFER_DATABASE_URL` to use a SQLAlchemy URL.
+The server binds to `127.0.0.1:8000` by default. Browse to `http://127.0.0.1:8000/docs` for the interactive API reference. The database is created at `data/monitor.db`; set `SNIFFER_DATA_DIR` to change the storage directory or `SNIFFER_DATABASE_URL` to use a SQLAlchemy URL. `.env.example` documents the default data-directory setting; copy its value into your shell environment because the app does not automatically load `.env` files.
 
-Run tests:
+In another terminal, install and start the frontend:
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+Open `http://127.0.0.1:5173`. The Vite development server proxies `/api` requests to the loopback backend.
+
+Run backend tests and frontend checks/build:
 
 ```powershell
 python -m pytest
+npm --prefix frontend run lint
+npm --prefix frontend run build
 ```
 
 ## Capture prerequisites and limitations

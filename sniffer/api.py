@@ -1,7 +1,6 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import ipaddress
-import os
 import socket
 
 import psutil
@@ -55,7 +54,7 @@ def _interfaces() -> list[dict]:
     result = []
     for name, entries in addresses.items():
         ipv4 = next((entry.address for entry in entries if entry.family == socket.AF_INET), None)
-        mac = next((entry.address for entry in entries if "AF_LINK" in str(entry.family) or "AF_PACKET" in str(entry.family)), None)
+        mac = next((entry.address for entry in entries if entry.family == psutil.AF_LINK), None)
         status = stats.get(name)
         result.append(
             {

@@ -52,6 +52,8 @@ class CaptureEngine:
     """Scapy adapter with a bounded metadata queue and an explicit authorization gate."""
 
     def __init__(self, queue_size: int = 1024) -> None:
+        if queue_size < 1:
+            raise ValueError("queue_size must be positive")
         self._queue: Queue = Queue(maxsize=queue_size)
         self._stop = Event()
         self._sniffer = None
@@ -98,14 +100,16 @@ class CaptureEngine:
 
     def stop(self) -> None:
         sniffer = self._sniffer
-        if sniffer is not None and sniffer.running:
-            sniffer.stop()
-        self._sniffer = None
-        self._stop.set()
-        self._interface = None
-        if self._worker is not None:
-            self._worker.join(timeout=2)
-            self._worker = None
+        try:
+            if sniffer is not None and sniffer.running:
+                sniffer.stop()
+        finally:
+            self._sniffer = None
+            self._stop.set()
+            self._interface = None
+            if self._worker is not None:
+                self._worker.join(timeout=2)
+                self._worker = None
 
     def _enqueue(self, packet, interface: str) -> None:
         try:

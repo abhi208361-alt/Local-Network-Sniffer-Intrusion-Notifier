@@ -1,8 +1,10 @@
 from scapy.layers.inet import IP, TCP, UDP
 from scapy.layers.l2 import Ether
 from fastapi.testclient import TestClient
+from types import SimpleNamespace
+import socket
 
-from sniffer.api import create_app
+from sniffer.api import _interfaces, create_app
 from sniffer.capture import CaptureEngine, parse_packet
 from sniffer.db import make_session_factory
 from sniffer.detection import TrafficAnalyzer
@@ -34,6 +36,17 @@ def test_port_scan_indicator_counts_distinct_ports_and_expires_old_entries():
     assert other.observe(
         {"source_ip": "192.0.2.12", "protocol": "TCP", "destination_port": 443}, now=7
     ) == []
+
+
+def test_analyzer_bounds_source_state():
+    analyzer = TrafficAnalyzer(syn_threshold=100, scan_threshold=100, max_sources=2)
+    for source in ("192.0.2.1", "192.0.2.2", "192.0.2.3"):
+        analyzer.observe({"source_ip": source, "protocol": "UDP"}, now=1)
+    assert len(analyzer._ports) == 0
+    for source in ("192.0.2.1", "192.0.2.2", "192.0.2.3"):
+        analyzer.observe({"source_ip": source, "protocol": "TCP", "destination_port": 80}, now=1)
+    assert len(analyzer._ports) == 2
+    assert len(analyzer._syn) == 0
 
 
 def test_packet_parser_returns_only_metadata():
@@ -109,3 +122,22 @@ def test_icmp_and_arp_packet_protocols_are_recognized():
 
     assert parse_packet(IP(src="192.0.2.1", dst="192.0.2.2") / ICMP())["protocol"] == "ICMP"
     assert parse_packet(ARP(psrc="192.0.2.3", pdst="192.0.2.4"))["protocol"] == "ARP"
+
+
+def test_interface_listing_returns_ipv4_mac_and_status(monkeypatch):
+    import sniffer.api as api
+
+    monkeypatch.setattr(api.psutil, "net_if_addrs", lambda: {
+        "lab0": [
+            SimpleNamespace(family=socket.AF_INET, address="192.0.2.9"),
+            SimpleNamespace(family=api.psutil.AF_LINK, address="02:00:00:00:00:09"),
+        ]
+    })
+    monkeypatch.setattr(api.psutil, "net_if_stats", lambda: {"lab0": SimpleNamespace(isup=True, speed=100)})
+    assert _interfaces() == [{
+        "name": "lab0",
+        "ipv4_address": "192.0.2.9",
+        "mac_address": "02:00:00:00:00:09",
+        "is_up": True,
+        "speed_mbps": 100,
+    }]
