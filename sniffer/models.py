@@ -36,6 +36,9 @@ class PacketMetadata(Base):
     protocol: Mapped[str] = mapped_column(String(12), index=True)
     packet_length: Mapped[int] = mapped_column(Integer)
     tcp_flags: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    dns_query_length: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dns_label_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dns_max_label_length: Mapped[int | None] = mapped_column(Integer, nullable=True)
     interface: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 

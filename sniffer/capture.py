@@ -21,6 +21,9 @@ def parse_packet(packet, interface: str | None = None) -> dict | None:
         "protocol": "OTHER",
         "packet_length": len(packet),
         "tcp_flags": None,
+        "dns_query_length": None,
+        "dns_label_count": None,
+        "dns_max_label_length": None,
         "interface": interface,
     }
     if packet.haslayer(IP):
@@ -38,6 +41,19 @@ def parse_packet(packet, interface: str | None = None) -> dict | None:
         elif packet.haslayer(UDP):
             udp = packet[UDP]
             metadata.update(protocol="UDP", source_port=int(udp.sport), destination_port=int(udp.dport))
+            try:
+                from scapy.layers.dns import DNS, DNSQR
+
+                if packet.haslayer(DNS) and packet.haslayer(DNSQR) and int(packet[DNS].qr) == 0:
+                    query_name = bytes(packet[DNSQR].qname).rstrip(b".")
+                    labels = query_name.split(b".") if query_name else []
+                    metadata.update(
+                        dns_query_length=len(query_name),
+                        dns_label_count=len(labels),
+                        dns_max_label_length=max(map(len, labels), default=0),
+                    )
+            except (TypeError, ValueError):
+                pass
         elif packet.haslayer(ICMP):
             metadata["protocol"] = "ICMP"
     elif packet.haslayer(ARP):
@@ -60,6 +76,8 @@ class CaptureEngine:
         self._worker: Thread | None = None
         self._interface: str | None = None
         self.dropped_packets = 0
+        self.error_count = 0
+        self.last_error: str | None = None
 
     @property
     def running(self) -> bool:
@@ -89,7 +107,8 @@ class CaptureEngine:
                 prn=lambda packet: self._enqueue(packet, interface),
             )
             self._sniffer.start()
-        except Exception:
+        except Exception as exc:
+            self._record_error(exc)
             self._stop.set()
             if self._worker is not None:
                 self._worker.join(timeout=2)
@@ -114,7 +133,8 @@ class CaptureEngine:
     def _enqueue(self, packet, interface: str) -> None:
         try:
             metadata = parse_packet(packet, interface)
-        except Exception:
+        except Exception as exc:
+            self._record_error(exc)
             return
         if metadata is None:
             return
@@ -131,7 +151,12 @@ class CaptureEngine:
                 continue
             try:
                 callback(metadata)
-            except Exception:
+            except Exception as exc:
+                self._record_error(exc)
                 continue
             finally:
                 self._queue.task_done()
+
+    def _record_error(self, error: Exception) -> None:
+        self.error_count += 1
+        self.last_error = str(error)[:500] or error.__class__.__name__

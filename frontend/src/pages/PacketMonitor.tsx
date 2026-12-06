@@ -55,7 +55,7 @@ export function PacketMonitor() {
       {error && <ErrorState message={error} />}
       <div className="control-row"><label htmlFor="interface-select">Interface</label><select id="interface-select" value={selected} disabled={capture?.running} onChange={(event) => setSelected(event.target.value)}>{interfaces.map((item) => <option key={item.name} value={item.name}>{item.name}{item.ipv4_address ? ` · ${item.ipv4_address}` : ''}</option>)}</select><button className={`button ${capture?.running ? 'button-danger' : 'button-primary'}`} disabled={working || (!capture?.running && (!selected || !authorized))} onClick={() => void toggleCapture()}>{working ? 'Working…' : capture?.running ? 'Stop capture' : 'Start capture'}</button></div>
       {!capture?.running && <label className="consent-check"><input type="checkbox" checked={authorized} onChange={(event) => setAuthorized(event.target.checked)} /> I am authorized to monitor this network and selected interface.</label>}
-      {capture && <p className="muted small-note">Queue drops: {capture.dropped_packets} · Capture does not inspect packet payloads.</p>}
+      {capture && <p className="muted small-note">Queue drops: {capture.dropped_packets} · Capture errors: {capture.error_count} · Capture does not store packet payloads.{capture.last_error ? ` Latest error: ${capture.last_error}` : ''}</p>}
     </Panel>
     <Panel title={`Recent packet metadata (${packets.length})`}>
       {packets.length ? <div className="table-scroll"><table>

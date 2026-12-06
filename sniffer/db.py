@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 
@@ -28,3 +28,20 @@ def make_session_factory(url: str | None = None) -> sessionmaker:
 
 
 SessionLocal = make_session_factory()
+
+
+def migrate_legacy_packet_metadata(engine) -> None:
+    """Add optional metadata columns without rebuilding or discarding SQLite data."""
+    inspector = inspect(engine)
+    if "packet_metadata" not in inspector.get_table_names():
+        return
+    columns = {column["name"] for column in inspector.get_columns("packet_metadata")}
+    additions = {
+        "dns_query_length": "INTEGER",
+        "dns_label_count": "INTEGER",
+        "dns_max_label_length": "INTEGER",
+    }
+    with engine.begin() as connection:
+        for name, column_type in additions.items():
+            if name not in columns:
+                connection.execute(text(f"ALTER TABLE packet_metadata ADD COLUMN {name} {column_type}"))

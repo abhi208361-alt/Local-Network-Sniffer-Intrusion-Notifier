@@ -1,16 +1,18 @@
 from contextlib import asynccontextmanager
+import asyncio
 from datetime import datetime, timezone
 import ipaddress
 import socket
+from threading import Lock
 
 import psutil
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from sqlalchemy import select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import sessionmaker
 
 from .capture import CaptureEngine
-from .db import Base, SessionLocal
+from .db import Base, SessionLocal, migrate_legacy_packet_metadata
 from .detection import TrafficAnalyzer
 from .models import Device, PacketMetadata, SecurityEvent
 
@@ -30,22 +32,70 @@ class AppState:
     def __init__(self, sessions: sessionmaker) -> None:
         self.sessions = sessions
         self.capture = CaptureEngine()
-        self.analyzer = TrafficAnalyzer()
+        self.analyzer = TrafficAnalyzer.from_environment()
+        self._alert_lock = Lock()
+        self._alert_subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
+
+    def subscribe(self, loop: asyncio.AbstractEventLoop) -> asyncio.Queue:
+        queue: asyncio.Queue = asyncio.Queue(maxsize=100)
+        with self._alert_lock:
+            self._alert_subscribers.add((loop, queue))
+        return queue
+
+    def unsubscribe(self, loop: asyncio.AbstractEventLoop, queue: asyncio.Queue) -> None:
+        with self._alert_lock:
+            self._alert_subscribers.discard((loop, queue))
+
+    def publish(self, event: dict, message_type: str = "event") -> None:
+        message = {"type": message_type, "event": event}
+        with self._alert_lock:
+            subscribers = tuple(self._alert_subscribers)
+        for loop, queue in subscribers:
+            if loop.is_closed():
+                self.unsubscribe(loop, queue)
+                continue
+            loop.call_soon_threadsafe(self._queue_alert, queue, message)
+
+    @staticmethod
+    def _queue_alert(queue: asyncio.Queue, message: dict) -> None:
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        queue.put_nowait(message)
+
+    @staticmethod
+    def event_data(event: SecurityEvent) -> dict:
+        return {
+            "id": event.id,
+            "category": event.category,
+            "severity": event.severity,
+            "description": event.description,
+            "source_ip": event.source_ip,
+            "evidence": event.evidence,
+            "acknowledged": event.acknowledged,
+            "created_at": event.created_at.isoformat(),
+        }
 
     def ingest(self, metadata: dict) -> None:
+        published = []
         with self.sessions() as session:
             session.add(PacketMetadata(**metadata))
             for detection in self.analyzer.observe(metadata):
-                session.add(
-                    SecurityEvent(
-                        category=detection.category,
-                        severity=detection.severity,
-                        description=detection.description,
-                        source_ip=detection.source_ip,
-                        evidence=detection.evidence,
-                    )
+                event = SecurityEvent(
+                    category=detection.category,
+                    severity=detection.severity,
+                    description=detection.description,
+                    source_ip=detection.source_ip,
+                    evidence=detection.evidence,
                 )
+                session.add(event)
+                published.append(event)
             session.commit()
+            for event in published:
+                session.refresh(event)
+                self.publish(self.event_data(event))
 
 
 def _interfaces() -> list[dict]:
@@ -74,11 +124,26 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         Base.metadata.create_all(bind=sessions.kw["bind"])
+        migrate_legacy_packet_metadata(sessions.kw["bind"])
         yield
         state.capture.stop()
 
     app = FastAPI(title="Local Network Sniffer & Intrusion Notifier", version="0.1.0", lifespan=lifespan)
     app.state.monitor = state
+
+    @app.websocket("/api/ws/alerts")
+    async def alert_stream(websocket: WebSocket):
+        await websocket.accept()
+        loop = asyncio.get_running_loop()
+        queue = state.subscribe(loop)
+        try:
+            await websocket.send_json({"type": "connected"})
+            while True:
+                await websocket.send_json(await queue.get())
+        except WebSocketDisconnect:
+            pass
+        finally:
+            state.unsubscribe(loop, queue)
 
     @app.get("/api/health")
     def health():
@@ -122,19 +187,19 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
             now = datetime.now(timezone.utc)
             if device is None and mac:
                 device = session.scalar(select(Device).where(Device.mac_address == mac))
+            discovery_event = None
             if device is None:
                 device = Device(ip_address=ip, mac_address=mac, hostname=payload.hostname)
                 session.add(device)
                 session.flush()
-                session.add(
-                    SecurityEvent(
-                        category="new_device",
-                        severity="informational",
-                        description="A previously unseen device was discovered",
-                        source_ip=ip,
-                        evidence=f"MAC address: {mac or 'not available'}",
-                    )
+                discovery_event = SecurityEvent(
+                    category="new_device",
+                    severity="informational",
+                    description="A previously unseen device was discovered",
+                    source_ip=ip,
+                    evidence=f"MAC address: {mac or 'not available'}",
                 )
+                session.add(discovery_event)
             else:
                 device.ip_address = ip
                 device.mac_address = mac or device.mac_address
@@ -142,6 +207,9 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
                 device.last_seen = now
             session.commit()
             session.refresh(device)
+            if discovery_event is not None:
+                session.refresh(discovery_event)
+                state.publish(state.event_data(discovery_event))
             return {"id": device.id, "ip_address": device.ip_address, "mac_address": device.mac_address, "trusted": device.trusted}
 
     @app.patch("/api/devices/{device_id}/trust")
@@ -168,6 +236,9 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
                     "protocol": row.protocol,
                     "packet_length": row.packet_length,
                     "tcp_flags": row.tcp_flags,
+                    "dns_query_length": row.dns_query_length,
+                    "dns_label_count": row.dns_label_count,
+                    "dns_max_label_length": row.dns_max_label_length,
                     "interface": row.interface,
                 }
                 for row in rows
@@ -177,19 +248,7 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
     def events(limit: int = Query(100, ge=1, le=1000)):
         with sessions() as session:
             rows = session.scalars(select(SecurityEvent).order_by(SecurityEvent.id.desc()).limit(limit))
-            return [
-                {
-                    "id": row.id,
-                    "category": row.category,
-                    "severity": row.severity,
-                    "description": row.description,
-                    "source_ip": row.source_ip,
-                    "evidence": row.evidence,
-                    "acknowledged": row.acknowledged,
-                    "created_at": row.created_at,
-                }
-                for row in rows
-            ]
+            return [state.event_data(row) for row in rows]
 
     @app.patch("/api/events/{event_id}/acknowledge")
     def acknowledge_event(event_id: int):
@@ -199,6 +258,8 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
                 raise HTTPException(status_code=404, detail="Event not found")
             event.acknowledged = True
             session.commit()
+            session.refresh(event)
+            state.publish(state.event_data(event), message_type="event_updated")
             return {"id": event.id, "acknowledged": True}
 
     @app.get("/api/capture")
@@ -207,6 +268,8 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
             "running": state.capture.running,
             "interface": state.capture.interface,
             "dropped_packets": state.capture.dropped_packets,
+            "error_count": state.capture.error_count,
+            "last_error": state.capture.last_error,
         }
 
     @app.post("/api/capture/start")
