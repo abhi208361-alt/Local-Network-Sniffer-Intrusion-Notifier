@@ -12,6 +12,9 @@ A local-first, passive defensive monitor for packet metadata visible to a networ
 - Historical device identity/source/trust changes, confidence and observation state; new-device events.
 - Nine configurable rate/volume indicators with per-source/per-rule cooldowns, analyst acknowledgement, false-positive classification, scoped temporary exclusions, evidence, and deterministic risk explanations.
 - Reconnectable WebSocket notifications backed by persistent events.
+- SOC dashboard metrics, bounded traffic analytics, address-based behavior profiles, and explainable baseline comparisons.
+- Analyst-managed incident timelines, local IOC management/matching, asynchronous JSON/CSV/PDF reports, and append-only application audit history.
+- A security posture view that documents implemented and missing controls without claiming certification.
 
 Unknown devices remain **unclassified** unless an analyst assigns a trust state. Capture and neighbor-table visibility depend on the host, interface, drivers, and network topology; this application cannot guarantee complete network visibility.
 
@@ -64,7 +67,7 @@ npm --prefix frontend audit --omit=dev
 
 Capture requires an explicit authorization acknowledgement and only stores metadata. The application performs no network probes, packet injection, firewall modifications, blocking, credential collection, or payload retention. Keep the unauthenticated API on loopback; remote deployment is not supported. The Windows/Npcap adapter path has not been live-tested in this development environment.
 
-Host neighbor tables are incomplete snapshots, particularly for switched and Wi-Fi client networks. Devices may lack a MAC address or hostname, and MAC randomization can make identity uncertain. Vendor enrichment, router/DHCP integrations, authentication/RBAC, and complete packet visibility are not implemented. See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) and [ETHICAL_GUIDELINES.md](ETHICAL_GUIDELINES.md).
+Host neighbor tables are incomplete snapshots, particularly for switched and Wi-Fi client networks. Devices may lack a MAC address or hostname, and MAC randomization can make identity uncertain. Vendor enrichment, router/DHCP integrations, authentication/RBAC, external threat-feed synchronization, and complete packet visibility are not implemented. Domain and URL IOCs are retained for analyst reference but cannot match DNS because DNS names are deliberately discarded. See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) and [ETHICAL_GUIDELINES.md](ETHICAL_GUIDELINES.md).
 
 ## Documentation
 

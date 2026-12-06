@@ -47,7 +47,7 @@ def test_additive_migration_preserves_legacy_rows_and_creates_backup(tmp_path):
             "FROM packet_metadata WHERE id=7"
         )).one()
         assert row == (7, "192.0.2.77", "TCP", 60, None)
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0001_additive_baseline"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0002_soc_workspaces"
     backups = list(tmp_path.glob("legacy.db.pre-migration-*.bak"))
     assert len(backups) == 1
     with sqlite3.connect(backups[0]) as backup:

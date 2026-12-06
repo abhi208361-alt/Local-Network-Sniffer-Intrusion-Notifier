@@ -139,3 +139,111 @@ export interface CaptureStatus {
   persistence_dropped?: number
   persistence_failed_writes?: number
 }
+
+export interface SocSummary {
+  generated_at: string
+  window_minutes: number
+  kpis: {
+    observed_events: number
+    active_detections: number
+    critical_detections: number
+    high_detections: number
+    observed_devices: number
+    new_devices: number
+    trusted_devices: number
+    unclassified_devices: number
+    enabled_rules: number
+    traffic_packets: number
+    traffic_bytes: number
+  }
+  capture: { running: boolean; interface: string | null; error_count: number; dropped_packets: number }
+  persistence: { queue_depth: number; queue_capacity: number; dropped_packets: number; failed_writes: number }
+  severity_distribution: { severity: string; count: number }[]
+  recent_events: EventRecord[]
+}
+
+export interface TrafficAnalytics {
+  since: string
+  until: string
+  bucket_minutes: number
+  total_packets: number
+  total_bytes: number
+  timeline: { timestamp: string; packets: number; bytes: number }[]
+  protocols: { protocol: string; packets: number; bytes: number }[]
+  top_sources: { ip: string; packets: number; bytes: number }[]
+  top_destinations: { ip: string; packets: number; bytes: number }[]
+  interfaces: { interface: string; packets: number; bytes: number }[]
+}
+
+export interface BehaviorProfile {
+  source_ip: string
+  window_hours: number
+  packets: number
+  bytes: number
+  average_packets_per_second: number
+  first_observed: string | null
+  last_observed: string | null
+  common_protocols: { protocol: string; packets: number }[]
+  common_destination_ports: { port: number; packets: number }[]
+  detection_count: number
+  identity_confidence: string
+}
+
+export interface Incident {
+  id: number
+  title: string
+  description: string
+  severity: string
+  priority: string
+  status: string
+  assigned_analyst: string | null
+  resolution_summary: string | null
+  created_at: string
+  updated_at: string
+  closed_at: string | null
+  event_ids?: number[]
+  device_ids?: number[]
+  evidence?: { id: number; source_type: string; source_id: number | null; details: string; observed_at: string | null; added_at: string }[]
+  timeline?: { id: number; actor: string; action: string; details: Record<string, unknown>; created_at: string }[]
+  detections?: EventRecord[]
+}
+
+export interface ThreatIndicator {
+  id: number
+  indicator_type: string
+  value: string
+  category: string
+  description: string
+  source: string
+  confidence: number
+  severity: string
+  first_seen: string
+  updated_at: string
+  expires_at: string | null
+  analyst_notes: string | null
+  enabled: boolean
+  expired: boolean
+}
+
+export interface ThreatMatch {
+  id: number
+  indicator: ThreatIndicator
+  packet_id: number
+  event_id: number | null
+  matched_field: string
+  matched_value: string
+  observed_at: string
+}
+
+export interface ReportJob {
+  id: number
+  report_type: string
+  output_format: string
+  status: string
+  since: string
+  until: string
+  filename: string | null
+  error: string | null
+  created_at: string
+  completed_at: string | null
+}

@@ -31,6 +31,7 @@ from .models import (
     utc_now,
 )
 from .persistence import PersistenceQueue
+from .soc import ReportWorker, create_soc_router, persist_ioc_matches, write_audit
 
 
 @dataclass
@@ -88,6 +89,7 @@ class AppState:
         self.capture = CaptureEngine()
         self.analyzer = TrafficAnalyzer.from_environment()
         self.persistence = PersistenceQueue(process_batch=self._persist_batch)
+        self.report_worker = ReportWorker(sessions)
         self._device_identity_lock = Lock()
         self.discovery = DeviceDiscovery(
             sessions,
@@ -106,6 +108,7 @@ class AppState:
         self._reload_exclusions()
         self.persistence.start()
         self.discovery.start()
+        self.report_worker.start()
 
     def stop(self) -> None:
         errors = []
@@ -116,6 +119,7 @@ class AppState:
         for worker, label in (
             (self.persistence, "Persistence worker"),
             (self.discovery, "Device discovery worker"),
+            (self.report_worker, "Report worker"),
         ):
             try:
                 if not worker.stop():
@@ -297,6 +301,10 @@ class AppState:
     def ingest(self, metadata: dict) -> None:
         self.persistence.submit(metadata)
 
+    def audit_action(self, action: str, resource_type: str, resource_id: int | str | None = None, context: dict | None = None) -> None:
+        with self.sessions() as session, session.begin():
+            write_audit(session, action, resource_type, resource_id, context)
+
     def _persist_batch(self, metadata_batch: list[dict]) -> None:
         packets = []
         events = []
@@ -331,6 +339,8 @@ class AppState:
                         confidence=0.75 if metadata.get("source_mac") else 0.4,
                     ))
             session.add_all(packets)
+            session.flush()
+            events.extend(persist_ioc_matches(session, packets, metadata_batch))
             session.add_all(events)
             session.commit()
             for event in events:
@@ -419,6 +429,10 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
 
     @app.websocket("/api/ws/alerts")
     async def alert_stream(websocket: WebSocket):
+        origin = websocket.headers.get("origin")
+        if not _trusted_websocket_origin(origin):
+            await websocket.close(code=1008, reason="Untrusted WebSocket origin")
+            return
         await websocket.accept()
         loop = asyncio.get_running_loop()
         queue = state.subscribe(loop)
@@ -468,6 +482,12 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
                 "dropped_notifications": state.notification_drops,
             },
             "discovery": state.discovery_health(),
+            "reports": {
+                "running": state.report_worker.running,
+                "queue_depth": state.report_worker.queue_depth,
+                "failed_jobs": state.report_worker.failed,
+                "last_error": state.report_worker.last_error,
+            },
         }
 
     @app.get("/api/interfaces")
@@ -630,6 +650,7 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
                 trust_state=device.trust_state,
                 confidence=device.confidence,
             ))
+            write_audit(session, "device_trust_changed", "device", device.id, {"trust_state": device.trust_state})
             session.commit()
             return {"id": device.id, "trusted": device.trusted, "trust_state": device.trust_state}
 
@@ -640,6 +661,7 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
             if device is None:
                 raise HTTPException(status_code=404, detail="Device not found")
             device.analyst_notes = payload.notes
+            write_audit(session, "device_notes_updated", "device", device.id)
             session.commit()
             return {"id": device.id, "analyst_notes": device.analyst_notes}
 
@@ -711,6 +733,7 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
             if event is None:
                 raise HTTPException(status_code=404, detail="Event not found")
             event.acknowledged = True
+            write_audit(session, "detection_acknowledged", "security_event", event.id)
             session.commit()
             session.refresh(event)
             state.publish(state.event_data(event), message_type="event_updated")
@@ -727,6 +750,9 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
                 event.acknowledged = True
             if payload.notes is not None:
                 event.analyst_notes = payload.notes
+            write_audit(session, "detection_false_positive_updated", "security_event", event.id, {
+                "false_positive": event.false_positive,
+            })
             session.commit()
             session.refresh(event)
             state.publish(state.event_data(event), message_type="event_updated")
@@ -739,6 +765,7 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
             if event is None:
                 raise HTTPException(status_code=404, detail="Event not found")
             event.analyst_notes = payload.notes
+            write_audit(session, "detection_notes_updated", "security_event", event.id)
             session.commit()
             session.refresh(event)
             state.publish(state.event_data(event), message_type="event_updated")
@@ -780,6 +807,7 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
                         target=rule_id,
                         details="Detection rule enabled state changed",
                     ))
+                write_audit(session, "detection_rule_updated", "detection_rule", rule_id, updates)
         except Exception:
             state.analyzer.configure_rule(rule_id, **current.__dict__)
             raise
@@ -835,6 +863,10 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
                     target=payload.rule_id or "all_rules",
                     details=f"Source {source_ip} excluded until {_timestamp(expires)}: {payload.reason}",
                 ))
+                write_audit(session, "detection_exclusion_created", "detection_exclusion", exclusion.id, {
+                    "source_ip": source_ip, "rule_id": payload.rule_id,
+                    "expires_at": _timestamp(expires), "reason": payload.reason,
+                })
                 session.commit()
                 session.refresh(exclusion)
         state._reload_exclusions()
@@ -858,6 +890,9 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
                 target=exclusion.rule_id or "all_rules",
                 details=f"Removed source exclusion for {exclusion.source_ip}",
             ))
+            write_audit(session, "detection_exclusion_removed", "detection_exclusion", exclusion.id, {
+                "source_ip": exclusion.source_ip, "rule_id": exclusion.rule_id,
+            })
             session.delete(exclusion)
             session.commit()
             state._reload_exclusions()
@@ -920,6 +955,11 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
             raise HTTPException(status_code=404, detail="Network interface not found")
         try:
             state.capture.start(payload.interface, state.ingest, payload.authorization_acknowledged)
+            try:
+                state.audit_action("capture_started", "capture", context={"interface": payload.interface})
+            except Exception:
+                state.capture.stop()
+                raise
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except RuntimeError as exc:
@@ -932,10 +972,12 @@ def create_app(sessions: sessionmaker = SessionLocal) -> FastAPI:
     def stop_capture():
         try:
             state.capture.stop()
+            state.audit_action("capture_stopped", "capture")
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return capture_status()
 
+    app.include_router(create_soc_router(sessions, state, state.report_worker))
     return app
 
 
@@ -951,6 +993,21 @@ def _normalize_api_mac(value: str | None) -> str | None:
     if len(pieces) != 6 or any(len(piece) != 2 or any(char not in "0123456789abcdef" for char in piece) for piece in pieces):
         raise HTTPException(status_code=422, detail="Invalid MAC address")
     return mac
+
+
+def _trusted_websocket_origin(origin: str | None) -> bool:
+    if not origin:
+        return True
+    configured = os.environ.get("SNIFFER_TRUSTED_ORIGINS")
+    allowed = {
+        value.strip().rstrip("/")
+        for value in (configured or (
+            "http://127.0.0.1:5173,http://localhost:5173,"
+            "http://127.0.0.1:8000,http://localhost:8000"
+        )).split(",")
+        if value.strip()
+    }
+    return origin.strip().rstrip("/") in allowed
 
 
 app = create_app()
