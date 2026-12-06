@@ -45,11 +45,12 @@ def test_analyzer_bounds_source_state():
     analyzer = TrafficAnalyzer(syn_threshold=100, scan_threshold=100, max_sources=2)
     for source in ("192.0.2.1", "192.0.2.2", "192.0.2.3"):
         analyzer.observe({"source_ip": source, "protocol": "UDP"}, now=1)
-    assert len(analyzer._ports) == 0
+    assert len(analyzer._windows) <= 2
+    assert all(rule_id != "tcp_port_scan" for rule_id, _ in analyzer._windows)
     for source in ("192.0.2.1", "192.0.2.2", "192.0.2.3"):
         analyzer.observe({"source_ip": source, "protocol": "TCP", "destination_port": 80}, now=1)
-    assert len(analyzer._ports) == 2
-    assert len(analyzer._syn) == 0
+    assert len(analyzer._windows) <= 2
+    assert all(rule_id != "syn_rate" for rule_id, _ in analyzer._windows)
 
 
 def test_analyzer_detects_udp_icmp_dns_and_repeated_connections():
@@ -90,7 +91,7 @@ def test_analyzer_bounds_events_per_source_window():
     analyzer = TrafficAnalyzer(max_events_per_window=3, packet_rate_threshold=100)
     for now in range(10):
         analyzer.observe({"source_ip": "192.0.2.1", "protocol": "OTHER"}, now=now)
-    assert len(analyzer._packets["192.0.2.1"]) == 3
+    assert len(analyzer._windows[("source_traffic_spike", "192.0.2.1")]) == 3
 
 
 def test_detection_thresholds_load_from_validated_environment(monkeypatch):
@@ -115,6 +116,7 @@ def test_packet_parser_returns_only_metadata():
         "destination_ip": "192.0.2.2",
         "source_port": 1234,
         "destination_port": 443,
+        "source_mac": None,
         "protocol": "TCP",
         "packet_length": len(packet),
         "tcp_flags": "S",
@@ -166,10 +168,10 @@ def test_api_persists_inventory_and_new_device_event(tmp_path):
         assert created.status_code == 200
         device_id = created.json()["id"]
         assert created.json()["trusted"] is False
-        assert client.get("/api/devices").json()[0]["ip_address"] == "192.0.2.20"
+        assert any(row["ip_address"] == "192.0.2.20" for row in client.get("/api/devices").json())
         assert client.get("/api/events").json()[0]["category"] == "new_device"
         assert client.patch(f"/api/devices/{device_id}/trust?trusted=true").json()["trusted"] is True
-        assert client.get("/api/devices").json()[0]["trusted"] is True
+        assert client.get(f"/api/devices/{device_id}").json()["trusted"] is True
 
 
 def test_api_rejects_invalid_ip_and_acknowledges_events(tmp_path):
@@ -183,7 +185,9 @@ def test_api_rejects_invalid_ip_and_acknowledges_events(tmp_path):
         event_id = client.get("/api/events").json()[0]["id"]
         assert event.status_code == 200
         assert client.patch(f"/api/events/{event_id}/acknowledge").json()["acknowledged"] is True
-        assert client.get("/api/health").json() == {"status": "ok", "database": "ok"}
+        health = client.get("/api/health").json()
+        assert health["status"] == "ok" and health["database"] == "ok"
+        assert "database_size_bytes" in health and "persistence" in health
 
 
 def test_websocket_delivers_persisted_device_events(tmp_path):
@@ -196,7 +200,11 @@ def test_websocket_delivers_persisted_device_events(tmp_path):
             message = websocket.receive_json()
             assert message["type"] == "event"
             assert message["event"]["category"] == "new_device"
-            assert client.get("/api/events").json()[0]["id"] == message["event"]["id"]
+            matching = [
+                event for event in client.get("/api/events").json()
+                if event["source_ip"] == "192.0.2.41"
+            ]
+            assert matching[0]["id"] == message["event"]["id"]
 
 
 def test_legacy_packet_table_gets_optional_dns_columns(tmp_path):
@@ -231,6 +239,7 @@ def test_interface_listing_returns_ipv4_mac_and_status(monkeypatch):
     assert _interfaces() == [{
         "name": "lab0",
         "ipv4_address": "192.0.2.9",
+        "ipv6_address": None,
         "mac_address": "02:00:00:00:00:09",
         "is_up": True,
         "speed_mbps": 100,

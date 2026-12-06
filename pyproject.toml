@@ -8,15 +8,16 @@ version = "0.1.0"
 description = "Local-first defensive network monitoring and intrusion notifications"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi==0.115.12",
+    "fastapi==0.165.2",
+    "alembic>=1.16,<2",
     "psutil==7.0.0",
-    "scapy==2.6.1",
+    "scapy==2.8.0",
     "sqlalchemy==2.0.40",
     "uvicorn[standard]==0.34.0",
 ]
 
 [project.optional-dependencies]
-test = ["httpx==0.28.1", "pytest==8.3.5"]
+test = ["httpx==0.28.1", "pytest==9.2.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

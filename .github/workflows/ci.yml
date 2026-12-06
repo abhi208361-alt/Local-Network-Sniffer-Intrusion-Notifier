@@ -16,7 +16,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: python -m pip install -e ".[test]"
+      - run: python -m pip install -e ".[test]" pip-audit
+      - run: python -m pip check
+      - run: python -m pip_audit
       - run: python -m pytest -q
 
   frontend:
@@ -33,4 +35,6 @@ jobs:
       - run: npm run lint
         working-directory: frontend
       - run: npm run build
+        working-directory: frontend
+      - run: npm audit --omit=dev
         working-directory: frontend

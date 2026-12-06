@@ -4,6 +4,7 @@ import { Layout } from './components/Layout'
 import { LoadingState } from './components/Panel'
 
 const Dashboard = lazy(() => import('./pages/Dashboard').then((module) => ({ default: module.Dashboard })))
+const DetectionRules = lazy(() => import('./pages/DetectionRules').then((module) => ({ default: module.DetectionRules })))
 const Events = lazy(() => import('./pages/Events').then((module) => ({ default: module.Events })))
 const Health = lazy(() => import('./pages/Health').then((module) => ({ default: module.Health })))
 const Inventory = lazy(() => import('./pages/Inventory').then((module) => ({ default: module.Inventory })))
@@ -21,6 +22,7 @@ export default function App() {
           <Route path="devices" element={<Suspense fallback={<LoadingState />}><Inventory /></Suspense>} />
           <Route path="packets" element={<Suspense fallback={<LoadingState />}><PacketMonitor /></Suspense>} />
           <Route path="alerts" element={<Suspense fallback={<LoadingState />}><Events /></Suspense>} />
+          <Route path="rules" element={<Suspense fallback={<LoadingState />}><DetectionRules /></Suspense>} />
           <Route path="reports" element={<Suspense fallback={<LoadingState />}><Reports /></Suspense>} />
           <Route path="health" element={<Suspense fallback={<LoadingState />}><Health /></Suspense>} />
           <Route path="*" element={<Navigate to="/" replace />} />
