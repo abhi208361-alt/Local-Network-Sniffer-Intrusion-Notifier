@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from queue import Empty, Full, Queue
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Callable
 
 
@@ -18,6 +18,7 @@ def parse_packet(packet, interface: str | None = None) -> dict | None:
         "destination_ip": None,
         "source_port": None,
         "destination_port": None,
+        "source_mac": None,
         "protocol": "OTHER",
         "packet_length": len(packet),
         "tcp_flags": None,
@@ -58,7 +59,12 @@ def parse_packet(packet, interface: str | None = None) -> dict | None:
             metadata["protocol"] = "ICMP"
     elif packet.haslayer(ARP):
         arp = packet[ARP]
-        metadata.update(protocol="ARP", source_ip=arp.psrc or None, destination_ip=arp.pdst or None)
+        metadata.update(
+            protocol="ARP",
+            source_ip=arp.psrc or None,
+            destination_ip=arp.pdst or None,
+            source_mac=(arp.hwsrc or None).lower() if arp.hwsrc else None,
+        )
     else:
         return None
     return metadata
@@ -75,60 +81,107 @@ class CaptureEngine:
         self._sniffer = None
         self._worker: Thread | None = None
         self._interface: str | None = None
+        self._lifecycle_lock = Lock()
         self.dropped_packets = 0
         self.error_count = 0
         self.last_error: str | None = None
 
     @property
     def running(self) -> bool:
-        return self._sniffer is not None and bool(self._sniffer.running)
+        with self._lifecycle_lock:
+            return self._sniffer is not None and bool(self._sniffer.running)
 
     @property
     def interface(self) -> str | None:
-        return self._interface
+        with self._lifecycle_lock:
+            return self._interface
+
+    @property
+    def worker_running(self) -> bool:
+        with self._lifecycle_lock:
+            return self._worker is not None and self._worker.is_alive()
 
     def start(self, interface: str, callback: Callable[[dict], None], authorization_acknowledged: bool) -> None:
         if not authorization_acknowledged:
             raise PermissionError("Confirm that you are authorized to monitor this network")
-        if self.running:
-            raise RuntimeError("Capture is already running")
         try:
             from scapy.all import AsyncSniffer
         except ImportError as exc:
             raise RuntimeError("Scapy is required for packet capture") from exc
-        self._interface = interface
-        self._stop.clear()
-        self._worker = Thread(target=self._consume, args=(callback,), daemon=True, name="sniffer-metadata")
-        self._worker.start()
-        try:
-            self._sniffer = AsyncSniffer(
-                iface=interface,
-                store=False,
-                prn=lambda packet: self._enqueue(packet, interface),
-            )
-            self._sniffer.start()
-        except Exception as exc:
-            self._record_error(exc)
-            self._stop.set()
-            if self._worker is not None:
-                self._worker.join(timeout=2)
-                self._worker = None
-            self._interface = None
-            self._sniffer = None
-            raise
+        start_error: Exception | None = None
+        worker: Thread | None = None
+        with self._lifecycle_lock:
+            if self._sniffer is not None and bool(self._sniffer.running):
+                raise RuntimeError("Capture is already running")
+            if self._worker is not None and self._worker.is_alive():
+                raise RuntimeError("Capture worker is still shutting down")
+            self._worker = None
+            self._interface = interface
+            self._stop.clear()
+            worker = Thread(target=self._consume, args=(callback,), daemon=True, name="sniffer-metadata")
+            self._worker = worker
+            try:
+                worker.start()
+                self._sniffer = AsyncSniffer(
+                    iface=interface,
+                    store=False,
+                    prn=lambda packet: self._enqueue(packet, interface),
+                )
+                self._sniffer.start()
+            except Exception as exc:
+                self._record_error(exc)
+                failed_sniffer = self._sniffer
+                if failed_sniffer is not None:
+                    try:
+                        if failed_sniffer.running:
+                            failed_sniffer.stop()
+                    except Exception as stop_exc:
+                        self._record_error(stop_exc)
+                self._stop.set()
+                self._sniffer = None
+                self._interface = None
+                start_error = exc
+        if start_error is not None:
+            worker.join(timeout=5)
+            with self._lifecycle_lock:
+                if not worker.is_alive() and self._worker is worker:
+                    self._worker = None
+            raise RuntimeError("Capture could not start") from start_error
 
     def stop(self) -> None:
-        sniffer = self._sniffer
+        with self._lifecycle_lock:
+            sniffer = self._sniffer
+        stop_error: Exception | None = None
         try:
             if sniffer is not None and sniffer.running:
                 sniffer.stop()
+        except Exception as exc:
+            self._record_error(exc)
+            stop_error = exc
         finally:
-            self._sniffer = None
-            self._stop.set()
-            self._interface = None
-            if self._worker is not None:
-                self._worker.join(timeout=2)
+            with self._lifecycle_lock:
+                worker = self._worker
+                self._stop.set()
+        if worker is not None:
+            worker.join(timeout=5)
+        try:
+            sniffer_still_running = sniffer is not None and bool(sniffer.running)
+        except Exception as exc:
+            self._record_error(exc)
+            sniffer_still_running = sniffer is not None
+        with self._lifecycle_lock:
+            worker_still_running = worker is not None and worker.is_alive()
+            if worker is not None and not worker_still_running and self._worker is worker:
                 self._worker = None
+            if not sniffer_still_running:
+                self._sniffer = None
+                self._interface = None
+        if worker_still_running:
+            raise RuntimeError("Capture metadata worker did not stop within five seconds") from stop_error
+        if sniffer_still_running:
+            raise RuntimeError("Capture adapter is still running after shutdown") from stop_error
+        if stop_error is not None:
+            raise RuntimeError("Capture stopped with an adapter error") from stop_error
 
     def _enqueue(self, packet, interface: str) -> None:
         try:

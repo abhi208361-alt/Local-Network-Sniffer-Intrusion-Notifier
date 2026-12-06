@@ -1,4 +1,4 @@
-import { Activity, AlertTriangle, Boxes, ChartNoAxesCombined, FileText, HeartPulse, Network, Radio, Shield } from 'lucide-react'
+import { Activity, AlertTriangle, Boxes, ChartNoAxesCombined, FileText, HeartPulse, Network, Radio, Shield, SlidersHorizontal } from 'lucide-react'
 import { NavLink, Outlet } from 'react-router-dom'
 
 const navigation = [
@@ -7,6 +7,7 @@ const navigation = [
   { to: '/devices', label: 'Device inventory', icon: Boxes },
   { to: '/packets', label: 'Packet monitor', icon: Radio },
   { to: '/alerts', label: 'Security events', icon: AlertTriangle },
+  { to: '/rules', label: 'Detection rules', icon: SlidersHorizontal },
   { to: '/reports', label: 'Reports', icon: FileText },
   { to: '/health', label: 'System health', icon: HeartPulse },
 ]

@@ -1,52 +1,78 @@
-# Development status and repository audit
+# Development status and implementation audit
 
-## Audit scope
+## Stage summary
 
-Reviewed the backend modules (`sniffer/`), SQLAlchemy models and database setup, the full existing test file, all React pages and shared frontend modules, package/configuration files, README, and ethical-use guidance. The repository is a small working prototype rather than the complete multi-user SOC platform in the project brief.
+| Stage | Status | Verified implementation |
+|---|---|---|
+| 1 — Core engineering and dependency security | PASS | Capture worker lifecycle, bounded asynchronous persistence, UTC serialization, SQLite concurrency settings, and upgraded vulnerable dependencies |
+| 2 — Database and persistence | PASS | Alembic additive baseline, legacy-data preservation and backup, batch writes, queue metrics, disabled-by-default retention, backup/restore |
+| 3 — Passive discovery and inventory | PARTIAL | Local interfaces, Windows IPv4/IPv6 or Linux neighbor tables, passive ARP, device/history APIs and UI; Windows command execution not live-tested |
+| 4 — Evidence-based detection | PARTIAL | Nine configurable rules, bounded windows/cooldowns, exclusions, analyst workflow, risk explanations, APIs and UI; Windows live traffic behavior not tested |
 
-## Existing implementation
+## Confirmed defects and fixes
 
-- FastAPI runs on loopback by default; the Vite development server also binds to loopback.
-- Scapy captures on one explicitly selected host interface after an explicit authorization acknowledgment. Payload bytes are discarded.
-- Packet metadata, device inventory, security events, basic detection-rule records, and settings are stored in SQLite/SQLAlchemy.
-- Inventory is updated through an API endpoint; capture does not passively discover host identities.
-- Sliding windows already detect elevated TCP SYN rates and TCP connections to many distinct ports. Findings are indicators, not confirmation.
-- React pages provide API-backed overview, interfaces, device trust management, packet monitoring, event acknowledgment, JSON/CSV exports, and basic health.
-- Existing tests cover packet parsing, SYN/scan rules, interfaces, device/event endpoints, and the capture authorization gate.
+| Location | Root cause and reproduction | Fix and regression coverage |
+|---|---|---|
+| `sniffer/capture.py`, `CaptureEngine.stop/start` | Shutdown could clear a live metadata-worker or capture-adapter reference after a stop timeout/error, allowing leaked workers and unsafe restarts. Reproduce with a blocked consumer or an adapter whose `stop()` fails. | Live worker/adapter references remain until confirmed stopped; restarts are rejected during drain; shutdown errors are surfaced. `test_capture_worker_can_stop_and_restart`, `test_capture_retains_reference_when_shutdown_times_out`, and `test_capture_retains_adapter_reference_when_stop_fails` cover the lifecycle. |
+| `sniffer/api.py`, packet ingestion / `sniffer/persistence.py` | Each packet was written synchronously in its processing callback, causing one transaction per packet and coupling capture throughput to SQLite. | Capture hands metadata to a bounded queue; a worker batches up to 64 records per transaction and reports drops/write failures. Batch, saturation, and drain tests cover the behavior. |
+| `sniffer/db.py`, startup schema update | The original hand-written migration only added three DNS columns, had no versioned revisions or pre-upgrade backup, and could not prepare the expanded schema. | Alembic additively adopts existing tables and creates missing ones; unstamped SQLite databases are backed up before upgrade. Tests verify legacy row preservation, backup contents, fresh schema consistency, and repeatable startup. |
+| `sniffer/api.py`, event timestamps / exclusions | SQLite may return timezone-naive datetimes although models declare timezone-aware columns; direct comparisons and serialization were inconsistent. | API serialization normalizes naive database values to UTC; exclusion cache comparisons normalize timestamps. API/event and exclusion tests exercise the persisted path. |
+| `sniffer/detection.py`, `TrafficAnalyzer.observe` | Rule windows and cooldown state were not synchronized for concurrent observation and rules were not configurable through persisted API settings. | A lock protects bounded state; per-rule configuration is validated and persisted; cooldown keys include source and rule. Threshold, expiration, configuration, and API tests cover this. |
+| `sniffer/discovery.py` and `sniffer/api.py`, device identity upsert | Concurrent manual inventory updates and passive neighbor observations could both see a missing identity and emit duplicate device rows/events. | A shared identity lock serializes API and passive upserts; ambiguous addresses across known interfaces remain separate. `test_concurrent_manual_and_passive_observations_create_one_device_event` covers the race alongside IP/MAC change tests. |
+| `sniffer/discovery.py`, device history | Observation and stale-status history entries omitted the device's current trust state, incorrectly recording trusted devices as unclassified. | History rows now copy the current trust state; `test_device_history_preserves_trust_state_across_observations` covers it. |
 
-## Changes in this upgrade
+## Implemented behavior
 
-- Added bounded sliding-window indicators for UDP and ICMP volume, per-source packet rate, repeated TCP SYN connections, and unusually long DNS query shape.
-- DNS query text is not retained: only query length, label count, and maximum label length are persisted. Optional DNS columns are added to existing packet tables without dropping rows.
-- Added environment-configurable detection thresholds and cooldown/window values.
-- Exposed capture processing errors and the latest error in capture status instead of silently discarding callback/parser failures.
-- Added a bounded, reconnectable WebSocket alert stream; event records remain in the database and acknowledgments are broadcast as updates.
-- Added focused unit/API/WebSocket/schema-compatibility tests and CI for backend tests and frontend lint/build.
+### Stage 1
 
-## Gaps, risks, and limitations
+- Capture remains opt-in, bound to the selected host adapter, and gated by explicit authorization acknowledgement.
+- Capture parsing returns packet metadata only; DNS names and packet payloads are never stored. Capture, persistence, discovery, and WebSocket buffers are bounded.
+- Capture and database-worker failures, drops, and queue depth are reported. SQLite uses WAL and a busy timeout for local reader/writer overlap.
+- Python dependencies are checked with `pip-audit`; FastAPI, Scapy, and pytest were upgraded after audit findings. The local editable project itself is not present on PyPI and is reported as unscanned by `pip-audit`.
+- npm production dependency audit reports no vulnerabilities. The requested `--omit=dev` audit does not scan frontend development dependencies.
 
-| Area | Current status |
-|---|---|
-| Authentication, registration, roles, authorization, session invalidation | Not implemented. Keep the service on loopback; do not expose it remotely. |
-| Device discovery, history, classification, randomized MAC handling | Inventory can be manually synchronized through the API only; no ARP scan or Windows neighbor-table polling. Unknown is not treated as malicious. |
-| Event correlation and incident investigation | Not implemented; detections remain independent evidence-backed indicators. |
-| Threat intelligence and AI explanations | Not implemented. No external provider is contacted. |
-| PDF or date-range reporting | JSON/CSV exports exist in the browser and are limited to current API result caps. |
-| Detailed dashboard statistics and packet filters | Current charts derive from recent packet results; packet monitor has no server-side filtering or pagination. |
-| Retention and performance | Packet rows are committed synchronously one at a time and are not automatically expired. Sustained high-volume capture can grow SQLite and affect throughput. The Scapy metadata queue and analyzer windows are bounded. |
-| Schema management | Startup adds the new nullable DNS columns to an existing `packet_metadata` table. There is no general migration framework for future schema changes. |
-| API security | No authentication, CSRF mechanism, rate limits, or configurable CORS policy. Loopback binding is a security boundary, not a substitute for remote deployment hardening. |
-| Windows 11 | Npcap, driver, adapter, and permission requirements are documented; actual capture cannot be confirmed on non-Windows/non-Npcap hosts. Firewall inspection is not implemented and no firewall settings are changed. |
+### Stage 2
+
+- Alembic revision `0001_additive_baseline` creates the current schema and adds missing columns to legacy tables without dropping rows. The migration intentionally has no destructive downgrade.
+- Existing unstamped SQLite databases are copied with SQLite's backup API before migration. New installations and repeat startup are supported.
+- Packet metadata and associated detections are persisted in the same batched transaction. Persistence capacity is 4,096 records, batches are capped at 64, and queue overflow/write failures are counted.
+- Packet, event, and device-history retention is disabled by default. When explicitly enabled, cleanup removes records older than the configured days.
+- `sniffer.db_ops` provides integrity-checked backup and restore; restore first saves the current database.
+
+### Stage 3
+
+- Discovery reads local interface address information, Windows `Get-NetNeighbor` IPv4/IPv6 tables, or Linux neighbor tables, and processes ARP observations already captured by Scapy.
+- It does not send probes. Device records retain IPv4/IPv6, MAC, interface, source, confidence, trust state, notes, first/last seen, status, and history. Unreliable hostname/vendor values stay empty.
+- Search/filter/pagination, device details/history, trust and notes updates, inventory counts, and discovery health are available through the API and inventory UI.
+- Neighbor-table state and capture visibility are incomplete snapshots; a stale observation is not proof that a device is offline or hostile.
+
+### Stage 4
+
+- Rule IDs: `syn_rate`, `tcp_port_scan`, `repeated_connections`, `udp_rate`, `icmp_rate`, `dns_metadata`, `source_traffic_spike`, `destination_concentration`, and `protocol_volume`.
+- Each rule has a persisted enabled state, threshold, window, severity, and cooldown. Window state and cooldowns are bounded and keyed by rule and source.
+- Detections preserve source/destination/protocol and structured evidence. DNS evidence contains only query-shape metrics, not names.
+- Events support filters, acknowledgement, false-positive classification, notes, statistics, and evidence display. Temporary source/rule exclusions expire and suppression actions are audited.
+- Risk scores are deterministic heuristics with explicit severity, evidence-ratio, and repeat-observation factors; they are not machine-learning confidence.
+- Rule configuration, event workflow, trend counts, and active exclusion management are available in the frontend.
 
 ## Validation record
 
-- `.venv/bin/python -m pytest -q` — 16 passed.
-- `npm --prefix frontend run lint` — passed.
-- `npm --prefix frontend run build` — TypeScript check and Vite production build passed.
-- `git diff --check` — passed.
+- Backend: `python -m pytest -q` — **38 passed**. One Starlette deprecation warning notes its `httpx`-based `TestClient` is deprecated in favor of `httpx2`.
+- Frontend: `npm --prefix frontend run lint` and `npm --prefix frontend run build` — **PASS**, including TypeScript compilation.
+- Database: fresh Alembic upgrade and schema check, additive legacy upgrade/backup preservation, retention, and restore checks — **PASS** in the backend suite.
+- Python dependencies: `python -m pip check` — **PASS**; `python -m pip_audit` — no known vulnerabilities. The editable local project is not published on PyPI and was skipped by the audit.
+- Frontend dependencies: `npm --prefix frontend audit --omit=dev` — **0 vulnerabilities**; development dependencies are excluded by this command.
+- Patch hygiene: `git diff --check` — **PASS**.
 
-Live packet capture and Windows/Npcap behavior require an authorized Windows lab and cannot be established by synthetic unit tests. CI has been added but was not run on GitHub in this session.
+The backend tests use synthetic packet metadata and isolated SQLite databases. Live Windows/Npcap capture, PowerShell neighbor enumeration on Windows, and visibility on representative managed/Wi-Fi networks have not been tested here. A successful synthetic test does not establish operational network visibility.
 
-## Recommended next work
+Live Windows/Npcap capture, PowerShell neighbor enumeration on Windows, and visibility on representative managed/Wi-Fi networks have not been tested here. A successful synthetic test does not establish operational network visibility.
 
-Implement a general migration system and retention/batched persistence before high-volume use, then add authenticated RBAC and audit logs before any network exposure. Follow with event correlation/incidents, server-side pagination/filters, ARP/neighbor-table discovery, and Windows-specific integration coverage. Optional external integrations should remain disabled by default and must exclude private/internal addresses.
+## Remaining limitations
+
+- No authentication or user roles; keep the API and frontend on loopback.
+- Vendor lookup, reverse DNS, router/DHCP integrations, and remote administration are not implemented.
+- Neighbor tables and packet capture cannot observe all hosts or traffic on many switched/Wi-Fi networks.
+- SQLite packet retention is disabled unless configured; long-running high-volume capture can grow the database. Queue drop counters must be checked before interpreting evidence.
+- Risk scoring is deterministic triage support, not a verdict.
+- Windows Npcap permissions, adapter naming, PowerShell output, and driver behavior require validation on an authorized Windows 11 host.

@@ -4,22 +4,22 @@ import {
   Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer,
   Tooltip, XAxis, YAxis,
 } from 'recharts'
-import { getDevices, getEvents, getPackets, getHealth } from '../api'
+import { getDeviceStats, getEvents, getPackets, getHealth } from '../api'
 import { EmptyState, ErrorState, LoadingState, Panel } from '../components/Panel'
 import { formatDate } from '../components/formatDate'
-import type { Device, EventRecord, Health, Packet } from '../types'
+import type { EventRecord, Health, Packet } from '../types'
 
 export function Dashboard() {
-  const [data, setData] = useState<{ devices: Device[]; events: EventRecord[]; packets: Packet[]; health: Health } | null>(null)
+  const [data, setData] = useState<{ deviceTotal: number; unclassified: number; events: EventRecord[]; packets: Packet[]; health: Health } | null>(null)
   const [error, setError] = useState('')
 
   useEffect(() => {
     let active = true
     const load = async () => {
       try {
-        const [devices, events, packets, health] = await Promise.all([getDevices(), getEvents(), getPackets(), getHealth()])
+        const [inventory, events, packets, health] = await Promise.all([getDeviceStats(), getEvents(), getPackets(), getHealth()])
         if (active) {
-          setData({ devices, events, packets, health })
+          setData({ deviceTotal: inventory.total, unclassified: inventory.unclassified, events, packets, health })
           setError('')
         }
       } catch {
@@ -44,8 +44,8 @@ export function Dashboard() {
   }))
   const unacknowledged = data.events.filter((event) => !event.acknowledged).length
   const cards = [
-    { label: 'Inventory devices', value: data.devices.length, icon: Boxes, note: 'Persisted records' },
-    { label: 'Untrusted devices', value: data.devices.filter((device) => !device.trusted).length, icon: ShieldAlert, note: 'Not marked trusted' },
+    { label: 'Inventory devices', value: data.deviceTotal, icon: Boxes, note: 'Observed records' },
+    { label: 'Unclassified devices', value: data.unclassified, icon: ShieldAlert, note: 'Not classified by an analyst' },
     { label: 'Recent packets', value: data.packets.length, icon: Radio, note: 'Latest 100 stored' },
     { label: 'Open events', value: unacknowledged, icon: AlertTriangle, note: 'Awaiting acknowledgement' },
   ]

@@ -38,6 +38,6 @@ export function Reports() {
   </>
 }
 
-function escapeCsv(value: string | number) {
+function escapeCsv(value: string | number | null) {
   return `"${String(value).replaceAll('"', '""')}"`
 }
