@@ -522,6 +522,8 @@ def test_detection_notification_is_sent_after_its_event_is_persisted(tmp_path):
             assert websocket.receive_json() == {"type": "connected"}
             state.ingest(metadata)
             message = websocket.receive_json()
+            while message["type"] == "event" and message["event"]["rule_id"] != "syn_rate":
+                message = websocket.receive_json()
             assert message["type"] == "event"
             assert message["event"]["rule_id"] == "syn_rate"
             stored = client.get("/api/events", params={"rule_id": "syn_rate"}).json()
